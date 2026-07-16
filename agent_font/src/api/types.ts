@@ -50,6 +50,7 @@ export type StreamEvent =
   | { type: 'tool'; status: string }
   | { type: 'token'; content: string } // 增量 token 片段
   | { type: 'done'; thread_id: string }
+  | { type: 'cancelled'; thread_id: string }
   | { type: 'error'; detail: string }
 
 export interface ChatWithFilesRequest {

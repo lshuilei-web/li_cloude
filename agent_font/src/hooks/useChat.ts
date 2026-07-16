@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import {
   chatStream,
   chatStreamWithFiles,
+  cancelSession,
   createSession,
   deleteSession,
   getSessionMessages,
@@ -104,6 +105,9 @@ export function useChat() {
   }, [])
 
   const stop = useCallback(() => {
+    if (activeSessionId) {
+      void cancelSession(activeSessionId).catch(() => undefined)
+    }
     streamBatcherRef.current?.flushNow()
     streamBatcherRef.current?.cancel()
     streamBatcherRef.current = null
@@ -115,9 +119,9 @@ export function useChat() {
         msg.isStreaming || msg.isToolRunning
           ? { ...msg, isStreaming: false, isToolRunning: false }
           : msg,
-      ),
+        ),
     )
-  }, [])
+  }, [activeSessionId])
 
   const sendMessage = useCallback(
     async (content: string, files: File[] = []) => {
@@ -185,6 +189,21 @@ export function useChat() {
         }
 
         if (event.type === 'done') {
+          batcher.flushNow()
+          setActiveSessionId(event.thread_id)
+          localStorage.setItem(ACTIVE_SESSION_KEY, event.thread_id)
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantId
+                ? { ...msg, isStreaming: false, isToolRunning: false }
+                : msg,
+            ),
+          )
+          void refreshSessions()
+          return
+        }
+
+        if (event.type === 'cancelled') {
           batcher.flushNow()
           setActiveSessionId(event.thread_id)
           localStorage.setItem(ACTIVE_SESSION_KEY, event.thread_id)

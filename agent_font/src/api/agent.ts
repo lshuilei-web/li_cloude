@@ -37,6 +37,10 @@ export async function deleteSession(threadId: string): Promise<void> {
   await apiClient.delete(`/sessions/${threadId}`)
 }
 
+export async function cancelSession(threadId: string): Promise<void> {
+  await apiClient.post(`/sessions/${threadId}/cancel`)
+}
+
 export async function listFiles(): Promise<FileItem[]> {
   const { data } = await apiClient.get<FileItem[]>('/files')
   return data

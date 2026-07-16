@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -24,6 +25,10 @@ ALLOWED_UPLOAD_SUFFIXES = {
     ".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm", ".epub", ".zip",
 }
 
+_cancelled_threads: set[str] = set()
+_active_stream_threads: set[str] = set()
+_cancelled_threads_lock = Lock()
+
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, description="用户消息")
@@ -36,6 +41,11 @@ class ChatResponse(BaseModel):
 
 
 class SessionResponse(BaseModel):
+    thread_id: str
+
+
+class CancelResponse(BaseModel):
+    cancelled: bool
     thread_id: str
 
 
@@ -67,6 +77,36 @@ class FileItem(BaseModel):
 
 def _thread_config(thread_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread_id}}
+
+
+def _mark_thread_active(thread_id: str) -> None:
+    with _cancelled_threads_lock:
+        _active_stream_threads.add(thread_id)
+        _cancelled_threads.discard(thread_id)
+
+
+def _mark_thread_inactive(thread_id: str) -> None:
+    with _cancelled_threads_lock:
+        _active_stream_threads.discard(thread_id)
+        _cancelled_threads.discard(thread_id)
+
+
+def _request_thread_cancel(thread_id: str) -> bool:
+    with _cancelled_threads_lock:
+        if thread_id not in _active_stream_threads:
+            return False
+        _cancelled_threads.add(thread_id)
+        return True
+
+
+def _clear_thread_cancel(thread_id: str) -> None:
+    with _cancelled_threads_lock:
+        _cancelled_threads.discard(thread_id)
+
+
+def _is_thread_cancelled(thread_id: str) -> bool:
+    with _cancelled_threads_lock:
+        return thread_id in _cancelled_threads
 
 
 def _extract_reply(result: dict) -> str:
@@ -167,12 +207,29 @@ def _agent_event_stream(
     yield f"data: {json.dumps({'type': 'start', 'thread_id': thread_id}, ensure_ascii=False)}\n\n"
 
     assistant_parts: list[str] = []
+    assistant_persisted = False
+
+    def persist_partial() -> None:
+        nonlocal assistant_persisted
+        if assistant_persisted:
+            return
+        partial = "".join(assistant_parts)
+        if partial.strip():
+            _persist_assistant_message(repo, thread_id, partial)
+        assistant_persisted = True
+
     try:
         for mode, data in agent.stream(
             {"messages": [HumanMessage(content=agent_message)]},
             config=_thread_config(thread_id),
             stream_mode=["messages", "updates"],
         ):
+            if _is_thread_cancelled(thread_id):
+                persist_partial()
+                _mark_thread_inactive(thread_id)
+                yield f"data: {json.dumps({'type': 'cancelled', 'thread_id': thread_id}, ensure_ascii=False)}\n\n"
+                return
+
             if mode == "updates":
                 if "tools" in data:
                     yield f"data: {json.dumps({'type': 'tool', 'status': 'running'}, ensure_ascii=False)}\n\n"
@@ -189,14 +246,22 @@ def _agent_event_stream(
                 payload = {"type": "token", "content": token}
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-        _persist_assistant_message(repo, thread_id, "".join(assistant_parts))
+        persist_partial()
+        _mark_thread_inactive(thread_id)
         yield f"data: {json.dumps({'type': 'done', 'thread_id': thread_id}, ensure_ascii=False)}\n\n"
+    except GeneratorExit:
+        persist_partial()
+        _mark_thread_inactive(thread_id)
+        raise
     except APIError as exc:
-        partial = "".join(assistant_parts)
-        if partial.strip():
-            _persist_assistant_message(repo, thread_id, partial)
+        persist_partial()
+        _mark_thread_inactive(thread_id)
         payload = {"type": "error", "detail": f"模型调用失败: {exc}"}
         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    except Exception:
+        persist_partial()
+        _mark_thread_inactive(thread_id)
+        raise
 
 
 def _streaming_response(event_stream: Iterator[str]) -> StreamingResponse:
@@ -282,6 +347,15 @@ def create_session() -> SessionResponse:
     repo: ChatRepository = app.state.repo
     thread_id = repo.create_session()
     return SessionResponse(thread_id=thread_id)
+
+
+@app.post("/sessions/{thread_id}/cancel", response_model=CancelResponse)
+def cancel_session(thread_id: str) -> CancelResponse:
+    repo: ChatRepository = app.state.repo
+    if not repo.session_exists(thread_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    cancelled = _request_thread_cancel(thread_id)
+    return CancelResponse(cancelled=cancelled, thread_id=thread_id)
 
 
 @app.get("/sessions/{thread_id}/messages", response_model=list[MessageItem])
@@ -381,6 +455,7 @@ def chat_stream(req: ChatRequest) -> StreamingResponse:
     repo: ChatRepository = app.state.repo
     thread_id = _resolve_thread_id(repo, req.thread_id)
     agent = app.state.agent
+    _mark_thread_active(thread_id)
     return _streaming_response(
         _agent_event_stream(agent, req.message, thread_id, repo, req.message)
     )
@@ -413,6 +488,7 @@ async def chat_stream_with_files(
     agent_message = _build_message_with_attachments(message, attachments)
     filenames = [name for name, _ in saved_files]
     user_display = _build_user_display_content(message, filenames)
+    _mark_thread_active(resolved_thread_id)
 
     def event_stream() -> Iterator[str]:
         if saved_files:
